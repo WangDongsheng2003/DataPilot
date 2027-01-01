@@ -1,4 +1,48 @@
-# DataPilot · 第 7 课：中文混合检索与语义重排
+# DataPilot · 第 8 课：LangGraph 销售分析助手
+
+激活虚拟环境后运行 `python main.py`。用下面的问题观察计划、检索来源、SQL、步骤结果和最终回答。
+
+1. 2011 年 11 月哪个国家销售额最高？再查该国当月销量前三的商品编码和件数。
+2. 那法国呢？
+3. 输入 `/reset` 后再问“那法国呢？”，验证新会话没有前面的时间和指标。输入 `/exit` 退出。
+
+第一问会用前一步查到的国家筛选商品。2011 年 11 月英国销售额为 £1,325,346.21，销量最高的商品编码为 22197，共 12,038 件。实际计划和查询写法由模型决定。
+
+## 执行图
+
+```mermaid
+flowchart TD
+    start([START]) --> plan_turn
+    plan_turn -->|闲聊、追问或拒绝| finish([END])
+    plan_turn -->|分析| retrieve
+    retrieve -->|口径解释或缺少依据| record
+    retrieve -->|查询或转化率| decide
+    decide --> calculate --> record
+    decide --> execute_sql
+    decide -->|条件不满足| record
+    execute_sql -->|可修复错误且未达上限| repair_sql
+    repair_sql -->|修正| execute_sql
+    repair_sql -->|重复或无法修复| record
+    execute_sql -->|成功、空结果或终止| record
+    record -->|还有步骤| retrieve
+    record -->|已完成| summarize --> finish
+```
+
+## 阅读顺序
+
+1. [agent_state.py](agent_state.py) 定义 `Plan`、`Step` 与 `AgentState`。计划先经过 Pydantic 验证，格式错误时重新请求一次。每轮最多 4 个步骤。
+2. [graph.py](graph.py) 用 `StateGraph` 连接节点。条件边读取状态，决定路径。计算和查库使用不同的工具。
+3. [nodes.py](nodes.py) 实现规划、按步骤检索、执行、纠错、记录和总结。[prompts.py](prompts.py) 保存模型指令。前序结果会传给下一步，模型可以跳过条件不成立的任务。计划在每次新提问时生成。
+4. [tools.py](tools.py) 区分可重试错误与终止错误。[database.py](database.py) 继续使用只读 SQLite、操作白名单、执行时间和返回行数限制。
+5. [main.py](main.py) 用 `app.stream(..., stream_mode="updates")` 输出节点进度。设置断点后可通过 `app.get_state(config).values` 查看当前状态，包括 `plan`、`findings`、`sql_history`。
+
+## 状态与纠错边界
+
+- 内存检查点 `InMemorySaver` 以 `thread_id` 隔离会话。规划时只读取最近 9 条消息（含本次提问）。每次新问题清空计划、来源、SQL 记录和重试次数。`/reset` 切换线程，结束进程后历史消失。
+- 每个销售步骤最多执行原查询和两次修正。字段名、表名或语法等错误会携带失败语句、SQLite 报错、真实表结构和业务依据交给模型。完全重复的失败 SQL 会被拦截。权限拒绝、超时、空结果不触发重试。
+- 纠错依靠执行反馈。SQL 即使能运行，指标口径、日期和分组也可能有误，请核对终端输出。模型调用次数随步骤和纠错次数变化，可能产生 API 费用。
+
+## 业务知识检索与 Text2SQL
 
 在虚拟环境中运行 `python main.py`，试着连续追问。
 
@@ -23,7 +67,7 @@ python rag.py --explain "每张小票平均花了多少钱"
 2. `lexical.py` 保留原问句，再按 [业务词典](knowledge/terms.json) 补充指标名。Jieba 保留完整业务术语，普通长词增加双字片段，英文列名按整体匹配。给词典加英文别名时使用小写。
 3. `rag.py` 用 BGE 向量和 BM25 各取最多 10 个小节，经 RRF 按名次融合及去重，保留最多 10 个候选。向量检索阶段不按固定相似度提前丢弃候选。
 4. `reranker.py` 把问题与各候选组成文本对，在 CPU 上联合打分。`rag.py` 中的 `MIN_LOGIT = -5.0` 是可调的初始值。返回达到下限的前 3 节，无匹配时提示补充问题。
-5. `tools.py` 的 `search_knowledge` 将原文送回模型，把来源列表放进 `ToolMessage.artifact`。程序只允许本轮检索命中后查库。引用编号会与本轮来源核对，结论是否得到原文支持仍需人工判断。
+5. `tools.py` 的 `search_knowledge` 将原文送回模型，把来源列表放进 `ToolMessage.artifact`。每个销售步骤先检索，命中后才能查库。引用编号会与本轮来源核对，结论是否得到原文支持仍需人工判断。
 
 ## 更新知识库
 
@@ -38,13 +82,7 @@ python rag.py --explain "每张小票平均花了多少钱"
 
 看终端里的 `[工具请求]` 和 `[工具结果]`。第一问应得到 2,769 笔订单、£1,509,496.33。第二问应沿用 2011 年 11 月，返回 United Kingdom、France、EIRE。输入 `/exit` 结束。
 
-## 顺着一次查询读代码
-
-1. `main.py` 的 `chat()` 把实际建表语句放进系统消息。DeepSeek 先检索业务口径，再生成 SQL 作为 `query_sales` 的参数。
-2. `tools.py` 的 `query_sales()` 调用 `database.py` 中的 `run_query()`。SQLite 以只读方式打开，仅允许查询 sales 和使用指定函数，限制执行时间和返回行数。
-3. `main.py` 的 `run_agent()` 把工具结果放回会话。模型可以修正 SQL，或根据查询结果回答。每个问题最多请求模型 5 次。
-
-数据库保存在本地。运行对话时，表结构、问题、会话历史、检索命中的业务原文和 SQL 结果（每次最多 20 行）会发送给 DeepSeek，调用可能产生费用。需要总数或金额时用 SQL 聚合，不能把前 20 行当成全部数据。
+数据库保存在本地。运行对话时，表结构、问题、近期会话、检索命中的业务原文、纠错所需的 SQL 与错误、查询结果（每次最多 20 行）会发送给 DeepSeek，调用可能产生费用。需要总数或金额时用 SQL 聚合，不能把前 20 行当成全部数据。
 
 ## 数据来源与口径
 

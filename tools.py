@@ -14,13 +14,22 @@ def search_knowledge(query: str) -> tuple[str, list[str]]:
     return retrieve(query)
 
 
-@tool
-def query_sales(sql: str) -> str:
-    """执行一条 SQLite 只读查询，统计 sales 表中的销售数据。最多返回 20 行。"""
+@tool(response_format="content_and_artifact")
+def query_sales(sql: str) -> tuple[str, dict]:
+    """执行一条只读 SQLite SELECT 或 WITH，统计 sales 的销售数据，最多返回 20 行。"""
     try:
-        return run_query(sql)
+        return run_query(sql), {}
     except (sqlite3.Error, ValueError, OverflowError) as error:
-        return f"查询失败：{error}。请核对表结构和 SQLite 语法，只能读取 sales。"
+        # 仅允许修复字段、表名、函数和语法等错误，其他错误默认终止。
+        reason = str(error)
+        retryable = isinstance(error, sqlite3.OperationalError) and any(
+            phrase in reason.lower() for phrase in (
+                "no such column", "no such table", "syntax error", "ambiguous column",
+                "incomplete input", "no such function", "wrong number of arguments",
+                "misuse of aggregate", "unrecognized token",
+            )
+        )
+        return f"查询失败：{reason}", {"error": reason, "retryable": retryable}
 
 
 @tool
