@@ -1,4 +1,35 @@
-# DataPilot · 第 5 课：Text2SQL
+# DataPilot · 第 7 课：中文混合检索与语义重排
+
+在虚拟环境中运行 `python main.py`，试着连续追问。
+
+1. 客单价和平均成交单价有什么区别？
+2. 2011 年 11 月这两个指标分别是多少？
+3. 那同月的复购率呢？
+
+第一问检索指标公式。第二问还需要查库，结果是每单 £545.14、每件 £2.00。第三问应指出数据库没有客户编号。回答中的 `[metrics.md:9]` 表示 `knowledge/metrics.md` 第 9 行，指向口径原文。交易统计值可以对照终端里的 SQL 及返回结果。
+
+## 本地查看检索过程
+
+```powershell
+python rag.py
+python rag.py --explain "每张小票平均花了多少钱"
+```
+
+以上命令不调用 DeepSeek。第一次运行会下载并校验 [中文 BGE](https://huggingface.co/Xenova/bge-small-zh-v1.5) 和 [BGE Reranker Base](https://huggingface.co/Xenova/bge-reranker-base) 的量化 ONNX 权重与分词器。文件保存在 `data/` 下，后续可离线检索。`--explain` 依次打印改写后的查询、切词、候选得分和入选片段。重排分数为原始 logit，不能解读为概率。
+
+## 检索流程
+
+1. `main.py` 提示 DeepSeek 根据会话补全追问。比如问过 2011 年 11 月的客单价后，可以接着问“那法国呢？”。
+2. `lexical.py` 保留原问句，再按 [业务词典](knowledge/terms.json) 补充指标名。Jieba 保留完整业务术语，普通长词增加双字片段，英文列名按整体匹配。给词典加英文别名时使用小写。
+3. `rag.py` 用 BGE 向量和 BM25 各取最多 10 个小节，经 RRF 按名次融合及去重，保留最多 10 个候选。向量检索阶段不按固定相似度提前丢弃候选。
+4. `reranker.py` 把问题与各候选组成文本对，在 CPU 上联合打分。`rag.py` 中的 `MIN_LOGIT = -5.0` 是可调的初始值。返回达到下限的前 3 节，无匹配时提示补充问题。
+5. `tools.py` 的 `search_knowledge` 将原文送回模型，把来源列表放进 `ToolMessage.artifact`。程序只允许本轮检索命中后查库。引用编号会与本轮来源核对，结论是否得到原文支持仍需人工判断。
+
+## 更新知识库
+
+编辑 [指标公式](knowledge/metrics.md)、[数据字典](knowledge/dataset.md)、[SQL 示例](knowledge/sql_examples.md)，或在 `knowledge/` 添加 Markdown 文件。每个 `## 标题` 及下方正文构成一个可引用片段。尽量保持小节简短，向量编码最多读取 512 个 token，重排的 512 个 token 由问题与小节共享。保存后重启程序，首次检索按内容指纹刷新 `data/knowledge.npz`。
+
+## 复查销售额
 
 本机已建好 `data/retail.db`。激活虚拟环境后运行 `python main.py`，依次输入以下问题。
 
@@ -9,11 +40,11 @@
 
 ## 顺着一次查询读代码
 
-1. `main.py` 的 `chat()` 把实际建表语句和统计口径放进系统消息。DeepSeek 生成 SQL 作为 `query_sales` 的参数。
+1. `main.py` 的 `chat()` 把实际建表语句放进系统消息。DeepSeek 先检索业务口径，再生成 SQL 作为 `query_sales` 的参数。
 2. `tools.py` 的 `query_sales()` 调用 `database.py` 中的 `run_query()`。SQLite 以只读方式打开，仅允许查询 sales 和使用指定函数，限制执行时间和返回行数。
 3. `main.py` 的 `run_agent()` 把工具结果放回会话。模型可以修正 SQL，或根据查询结果回答。每个问题最多请求模型 5 次。
 
-数据库保存在本地。表结构、问题、会话历史和工具返回的结果（每次最多 20 行）会发送给 DeepSeek，调用可能产生费用。需要总数或金额时用 SQL 聚合，不能把前 20 行当成全部数据。
+数据库保存在本地。运行对话时，表结构、问题、会话历史、检索命中的业务原文和 SQL 结果（每次最多 20 行）会发送给 DeepSeek，调用可能产生费用。需要总数或金额时用 SQL 聚合，不能把前 20 行当成全部数据。
 
 ## 数据来源与口径
 
@@ -39,5 +70,6 @@ python -m venv .venv
 New-Item -ItemType Directory -Path data -Force
 curl.exe -fL https://archive.ics.uci.edu/static/public/352/online+retail.zip -o data/online_retail.zip
 .\.venv\Scripts\python.exe import_retail.py
+.\.venv\Scripts\python.exe rag.py
 .\.venv\Scripts\python.exe main.py
 ```

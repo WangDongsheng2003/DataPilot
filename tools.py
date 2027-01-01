@@ -5,6 +5,13 @@ import sqlite3
 from langchain_core.tools import tool
 
 from database import run_query
+from rag import retrieve
+
+
+@tool(response_format="content_and_artifact")
+def search_knowledge(query: str) -> tuple[str, list[str]]:
+    """检索业务指标、字段、数据范围及 SQL 范例。用独立完整的问句改写追问，保留用户原意。"""
+    return retrieve(query)
 
 
 @tool
